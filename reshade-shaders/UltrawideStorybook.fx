@@ -26,15 +26,15 @@ uniform float StorybookTransition <
 	ui_label = "Zoom transition (ms)";
 	ui_type = "slider";
 	ui_min = 0.0; ui_max = 200.0; ui_step = 5.0;
-	ui_tooltip = "Smooth the transition when the picture is already visible. Dark fades engage immediately.";
+	ui_tooltip = "Smooth the zoom for gray borders. Clear black borders with sharp picture edges engage immediately.";
 > = 65.0;
 
 uniform float StorybookFrameMs < source = "frametime"; >;
 
 // Run the detector once per frame, not once per screen pixel.
-texture StorybookDecision { Width = 1; Height = 1; Format = R8; };
+texture StorybookDecision { Width = 1; Height = 1; Format = R16F; };
 sampler StorybookRead { Texture = StorybookDecision; };
-texture StorybookPrevious { Width = 1; Height = 1; Format = R8; };
+texture StorybookPrevious { Width = 1; Height = 1; Format = R16F; };
 sampler StorybookHistory { Texture = StorybookPrevious; };
 
 float StorybookLevel(float2 uv)
@@ -53,11 +53,10 @@ float4 StorybookDetect(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
 	float bar = 130.0 / 1080.0;
 	float4 hits = 0.0;
 	float4 deepBlack = 0.0;
-	float2 sideLight = 0.0;
-	float faint = 0.0;
-	float peak = 0.0;
+	float4 sharp = 0.0;
+	float dx = 3.0 * BUFFER_RCP_WIDTH;
+	float dy = 3.0 * BUFFER_RCP_HEIGHT;
 	float picture = 0.0;
-	float edges = 0.0;
 	float bright = max(0.075, StorybookBlack * 1.5);
 	// Probe both the outer and inner parts of each border. Avoid corners
 	// and the center of the lower bar where loading text often appears.
@@ -77,35 +76,38 @@ float4 StorybookDetect(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
 		hits += step(border, StorybookBlack);
 		deepBlack += step(border, 0.009);
 
-		// Require detail just inside the expected picture as well as in its body.
-		float4 rim = float4(
-			StorybookLevel(float2(x, bar + 0.018)),
-			StorybookLevel(float2(x, 1.0 - bar - 0.018)),
-			StorybookLevel(float2(side + 0.015, y)),
-			StorybookLevel(float2(1.0 - side - 0.015, y)));
+		// A menu fade can leave dark margins. Look for a brightness jump
+		// across the exact video boundary at the same position on each side.
+		float4 outerLevel = float4(
+			StorybookLevel(float2(side - dx, y)),
+			StorybookLevel(float2(1.0 - side + dx, y)),
+			StorybookLevel(float2(x, bar - dy)),
+			StorybookLevel(float2(bx, 1.0 - bar + dy)));
+		float4 innerLevel = float4(
+			StorybookLevel(float2(side + dx, y)),
+			StorybookLevel(float2(1.0 - side - dx, y)),
+			StorybookLevel(float2(x, bar + dy)),
+			StorybookLevel(float2(bx, 1.0 - bar - dy)));
+		sharp += step(outerLevel, StorybookBlack) * step(0.015, innerLevel - outerLevel);
 		float2 body = float2(StorybookLevel(float2(x, 0.36)), StorybookLevel(float2(x, 0.64)));
-		edges += dot(step(bright, rim), float4(1.0, 1.0, 1.0, 1.0));
-		sideLight += step(0.015, rim.zw);
 		picture += dot(step(bright, body), float2(1.0, 1.0));
-		float strongest = max(max(rim.x, rim.y), max(rim.z, rim.w));
-		strongest = max(strongest, max(body.x, body.y));
-		faint += step(0.015, strongest);
-		peak = max(peak, strongest);
 	}
 
 	// Release immediately on gameplay. Preserve the zoom through black frames.
 	if (min(min(hits.x, hits.y), min(hits.z, hits.w)) < 14.0)
 		return 0.0;
 	float previous = tex2Dlod(StorybookHistory, float4(0.5, 0.5, 0.0, 0.0)).r;
-	// During fades the art can start in the center or at just one edge.
-	// Accept that weaker signal only against four nearly pure black borders.
-	bool cleanBars = all(deepBlack >= 14.0);
-	// A few clips wipe in from one side before the middle becomes visible.
-	bool sideWipe = all(deepBlack >= 15.0) && max(sideLight.x, sideLight.y) >= 2.0;
-	if (peak < 0.12 && cleanBars && (faint >= 3.0 || sideWipe))
+	// Some clips wipe in from one side before the center is visible.
+	bool sideWipe = all(deepBlack >= 15.0) && max(sharp.x, sharp.y) >= 2.0;
+	bool boundary = any(sharp >= 3.0);
+	if (sideWipe || (boundary && all(deepBlack >= 14.0)))
 		return 1.0;
-	if (previous < 0.5 && (edges < 3.0 || picture < 3.0))
-		return 0.0;
+	if (previous < 0.5)
+	{
+		// For gray bars, also require visible detail in the picture.
+		if (!boundary || picture < 3.0)
+			return 0.0;
+	}
 	float advance = max(1.0, StorybookFrameMs) / max(1.0, StorybookTransition);
 	return saturate(max(0.5, previous) + 0.5 * advance);
 }
